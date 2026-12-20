@@ -1,9 +1,7 @@
 use super::{checked_mtime, ConfinedFsError, RestoredFileId, RestoredFileMeta, WrittenFileOutcome};
 #[path = "backup_confined_fs_win_acl.rs"]
 mod acl;
-use acl::{
-    apply_preserved_dacl, capture_existing_dacl, restrict_to_owner, OwnedSecurityDescriptor,
-};
+use acl::{apply_preserved_dacl, capture_existing_dacl, restrict_to_owner};
 use std::ffi::{c_void, OsStr};
 use std::fs::{File, Metadata, OpenOptions};
 use std::io::{self, ErrorKind, Read};
@@ -73,11 +71,20 @@ struct NtOpenSpec {
 
 struct ExistingLeaf {
     id: RestoredFileId,
-    security: OwnedSecurityDescriptor,
+    file: File,
 }
 
-fn is_reparse_or_symlink(meta: &Metadata) -> bool {
-    meta.file_type().is_symlink() || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+struct SavedLeaf {
+    file: File,
+    name: String,
+}
+
+fn reject_reparse_point(meta: &Metadata) -> Result<(), ConfinedFsError> {
+    if meta.file_type().is_symlink() || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    {
+        return Err(ConfinedFsError::SymlinkRefused);
+    }
+    Ok(())
 }
 
 fn nt_create_relative(parent: &File, name: &OsStr, spec: NtOpenSpec) -> Result<File, i32> {
@@ -167,17 +174,20 @@ fn nt_step_dir(parent: &File, name: &OsStr, create: bool) -> Result<File, Confin
             status as u32
         )))
     })?;
+    require_directory(&dir)?;
+    Ok(dir)
+}
+
+fn require_directory(dir: &File) -> Result<(), ConfinedFsError> {
     let meta = dir.metadata().map_err(ConfinedFsError::CreateDir)?;
-    if is_reparse_or_symlink(&meta) {
-        return Err(ConfinedFsError::SymlinkRefused);
-    }
+    reject_reparse_point(&meta)?;
     if !meta.is_dir() {
         return Err(ConfinedFsError::CreateDir(io::Error::new(
             ErrorKind::AlreadyExists,
             "path component is not a directory",
         )));
     }
-    Ok(dir)
+    Ok(())
 }
 
 fn open_root_dir(root: &Path) -> Result<File, ConfinedFsError> {
@@ -225,17 +235,16 @@ fn file_identity_from_handle(file: &File) -> Result<RestoredFileId, ConfinedFsEr
 
 /// Fallback for filesystems without `FileIdInfo`.
 fn file_index_from_handle(file: &File) -> Result<RestoredFileId, ConfinedFsError> {
-    let mut fallback = std::mem::MaybeUninit::<BY_HANDLE_FILE_INFORMATION>::zeroed();
-    // SAFETY: `file` is a valid open handle and `fallback` is writable storage.
-    let ok = unsafe { // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
-        GetFileInformationByHandle(file.as_raw_handle() as _, fallback.as_mut_ptr())
-    };
+    let mut info = std::mem::MaybeUninit::<BY_HANDLE_FILE_INFORMATION>::zeroed();
+    // SAFETY: `file` is a valid open handle and `info` is writable storage.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle() as _, info.as_mut_ptr()) };
     if ok == 0 {
         return Err(ConfinedFsError::Extract(io::Error::last_os_error()));
     }
-    // SAFETY: `GetFileInformationByHandle` succeeded and initialized `fallback`.
+    // SAFETY: `GetFileInformationByHandle` succeeded and initialized `info`.
     // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
-    let info = unsafe { fallback.assume_init() };
+    let info = unsafe { info.assume_init() };
     Ok(RestoredFileId {
         volume: u64::from(info.dwVolumeSerialNumber),
         file_id: (u128::from(info.nFileIndexHigh) << 32) | u128::from(info.nFileIndexLow),
@@ -245,12 +254,16 @@ fn file_index_from_handle(file: &File) -> Result<RestoredFileId, ConfinedFsError
 fn inspect_existing_leaf(
     parent: &File,
     leaf: &OsStr,
+    reserve: bool,
 ) -> Result<Option<ExistingLeaf>, ConfinedFsError> {
     let spec = NtOpenSpec {
-        desired_access: FILE_READ_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE,
+        desired_access: FILE_READ_ATTRIBUTES
+            | READ_CONTROL
+            | SYNCHRONIZE
+            | if reserve { DELETE_ACCESS } else { 0 },
         disposition: FILE_OPEN,
         options: FILE_OPEN_REPARSE_POINT_NT | FILE_SYNCHRONOUS_IO_NONALERT,
-        share_access: FILE_SHARE_ALL,
+        share_access: if reserve { 0 } else { FILE_SHARE_ALL },
     };
     let existing = match nt_create_relative(parent, leaf, spec) {
         Ok(file) => file,
@@ -263,24 +276,28 @@ fn inspect_existing_leaf(
         }
     };
     let meta = existing.metadata().map_err(ConfinedFsError::Extract)?;
-    if is_reparse_or_symlink(&meta) {
-        return Err(ConfinedFsError::SymlinkRefused);
-    }
+    reject_reparse_point(&meta)?;
     if !meta.is_file() {
         return Err(ConfinedFsError::Extract(io::Error::other(
             "backup target is not a regular file",
         )));
     }
-    let id = file_identity_from_handle(&existing)?;
-    let security = capture_existing_dacl(&existing)?;
-    Ok(Some(ExistingLeaf { id, security }))
+    if reserve && meta.permissions().readonly() {
+        return Err(ConfinedFsError::Extract(io::Error::other(
+            "backup target is read-only",
+        )));
+    }
+    Ok(Some(ExistingLeaf {
+        id: file_identity_from_handle(&existing)?,
+        file: existing,
+    }))
 }
 
-fn mark_delete_on_close(file: &File) {
+fn mark_delete_on_close(file: &File) -> io::Result<()> {
     let info = FILE_DISPOSITION_INFO { DeleteFile: true };
     // SAFETY: `file` was opened with `DELETE` access and `info` is valid `FILE_DISPOSITION_INFO`.
     // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
-    let _ = unsafe {
+    let ok = unsafe {
         SetFileInformationByHandle(
             file.as_raw_handle() as _,
             FileDispositionInfo,
@@ -288,14 +305,17 @@ fn mark_delete_on_close(file: &File) {
             std::mem::size_of::<FILE_DISPOSITION_INFO>() as u32,
         )
     };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
-/// Without `replace`, a leaf that appeared after inspection makes the rename fail.
+/// Never overwrite another directory entry, even during rollback.
 fn rename_handle_in_same_dir(
     parent_dir: &File,
     file: &File,
     leaf: &OsStr,
-    replace: bool,
 ) -> Result<(), ConfinedFsError> {
     let wide: Vec<u16> = leaf.encode_wide().collect();
     let name_bytes = u32::try_from(wide.len().saturating_mul(2))
@@ -308,7 +328,7 @@ fn rename_handle_in_same_dir(
     // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
     unsafe {
         (*ptr).Anonymous = FILE_RENAME_INFO_0 {
-            ReplaceIfExists: replace,
+            ReplaceIfExists: false,
         };
         (*ptr).RootDirectory = parent_dir.as_raw_handle() as _;
         (*ptr).FileNameLength = name_bytes;
@@ -366,24 +386,74 @@ fn create_sibling_temp_file(parent: &File) -> Result<File, ConfinedFsError> {
     })
 }
 
+/// A Windows rename cannot compare the target ID. Move only the checked file by
+/// its unshared handle. The original survives a crash or a lost race under this name.
+fn save_existing_leaf(
+    parent: &File,
+    leaf: &OsStr,
+    expected: &ExistingLeaf,
+    tmp: &File,
+) -> Result<SavedLeaf, ConfinedFsError> {
+    let Some(current) = inspect_existing_leaf(parent, leaf, true)?.filter(|f| f.id == expected.id)
+    else {
+        return Err(ConfinedFsError::Extract(io::Error::other(
+            "backup target identity changed before publish",
+        )));
+    };
+    apply_preserved_dacl(tmp, &capture_existing_dacl(&current.file)?)?;
+    let seq = TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let name = format!(".hermes-restore-{}-{seq}.original", std::process::id());
+    rename_handle_in_same_dir(parent, &current.file, OsStr::new(&name))?;
+    Ok(SavedLeaf {
+        file: current.file,
+        name,
+    })
+}
+
+fn publish_staged(
+    parent: &File,
+    tmp: &File,
+    leaf: &OsStr,
+    saved: Option<&SavedLeaf>,
+    target: &Path,
+) -> Result<(), ConfinedFsError> {
+    if let Err(err) = rename_handle_in_same_dir(parent, tmp, leaf) {
+        let _ = mark_delete_on_close(tmp);
+        if let Some(old) = saved {
+            if rename_handle_in_same_dir(parent, &old.file, leaf).is_err() {
+                return Err(ConfinedFsError::Extract(io::Error::other(format!(
+                    "could not publish or roll back {target:?}, original saved as {:?}",
+                    target.with_file_name(&old.name)
+                ))));
+            }
+        }
+        return Err(err);
+    }
+    if let Some(old) = saved {
+        mark_delete_on_close(&old.file).map_err(|err| {
+            ConfinedFsError::Extract(io::Error::other(format!(
+                "restored {target:?} but original remains at {:?}: {err}",
+                target.with_file_name(&old.name)
+            )))
+        })?;
+    }
+    Ok(())
+}
+
 /// Restricts the temp file to its owner before any restored byte is written, then gives it
 /// the destination's DACL (or the one the directory gave it) just before publication.
-fn stage_and_publish(
+fn stage_and_save(
     parent_dir: &File,
     tmp: &mut File,
     leaf: &OsStr,
-    existing: Option<&OwnedSecurityDescriptor>,
+    existing: Option<&ExistingLeaf>,
     reader: &mut dyn Read,
     meta: RestoredFileMeta,
-) -> Result<RestoredFileId, ConfinedFsError> {
-    let inherited;
-    let final_dacl = match existing {
-        Some(security) => security,
-        None => {
-            inherited = capture_existing_dacl(tmp)?;
-            &inherited
-        }
-    };
+) -> Result<(RestoredFileId, Option<SavedLeaf>), ConfinedFsError> {
+    let inherited = existing
+        .is_none()
+        .then(|| capture_existing_dacl(tmp))
+        .transpose()?;
     restrict_to_owner(tmp)?;
     io::copy(reader, tmp).map_err(ConfinedFsError::Extract)?;
     if let Some(secs) = meta.mtime {
@@ -391,9 +461,13 @@ fn stage_and_publish(
             .map_err(ConfinedFsError::Extract)?;
     }
     let current_id = file_identity_from_handle(tmp)?;
-    apply_preserved_dacl(tmp, final_dacl)?;
-    rename_handle_in_same_dir(parent_dir, tmp, leaf, existing.is_some())?;
-    Ok(current_id)
+    if let Some(dacl) = inherited {
+        apply_preserved_dacl(tmp, &dacl)?;
+    }
+    let saved = existing
+        .map(|expected| save_existing_leaf(parent_dir, leaf, expected, tmp))
+        .transpose()?;
+    Ok((current_id, saved))
 }
 
 pub(super) fn write_confined_file(
@@ -407,19 +481,19 @@ pub(super) fn write_confined_file(
         .file_name()
         .ok_or_else(|| ConfinedFsError::Extract(io::Error::other("missing backup file name")))?;
     let parent_dir = ensure_confined_dir(root, parent_rel)?;
-    let existing = inspect_existing_leaf(&parent_dir, leaf)?;
+    let existing = inspect_existing_leaf(&parent_dir, leaf, false)?;
     let mut tmp = create_sibling_temp_file(&parent_dir)?;
-    let security = existing.as_ref().map(|entry| &entry.security);
-    match stage_and_publish(&parent_dir, &mut tmp, leaf, security, reader, meta) {
-        Ok(current_id) => Ok(WrittenFileOutcome {
-            previous_id: existing.map(|entry| entry.id),
-            current_id,
-        }),
-        Err(err) => {
-            mark_delete_on_close(&tmp);
-            Err(err)
-        }
-    }
+    let (current_id, saved) =
+        stage_and_save(&parent_dir, &mut tmp, leaf, existing.as_ref(), reader, meta).inspect_err(
+            |_| {
+                let _ = mark_delete_on_close(&tmp);
+            },
+        )?;
+    publish_staged(&parent_dir, &tmp, leaf, saved.as_ref(), &root.join(rel))?;
+    Ok(WrittenFileOutcome {
+        previous_id: existing.map(|entry| entry.id),
+        current_id,
+    })
 }
 
 // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
@@ -443,12 +517,10 @@ fn nt_create_file_fn() -> Option<NtCreateFileFn> {
         // SAFETY: `ntdll.dll` is loaded in every Windows process and exports `NtCreateFile`.
         // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
         let module = unsafe { GetModuleHandleA(c"ntdll.dll".as_ptr().cast::<u8>()) };
-        if module.is_null() {
-            return None;
-        }
+        let module = std::ptr::NonNull::new(module)?;
         // SAFETY: `module` is a valid non-null handle to `ntdll.dll`.
         // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
-        let sym = unsafe { GetProcAddress(module, c"NtCreateFile".as_ptr().cast::<u8>()) };
+        let sym = unsafe { GetProcAddress(module.as_ptr(), c"NtCreateFile".as_ptr().cast::<u8>()) };
         // SAFETY: `NtCreateFile` matches the documented 11-parameter NT syscall signature.
         // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
         (!sym.is_null()).then(|| unsafe { std::mem::transmute::<*mut c_void, NtCreateFileFn>(sym) })

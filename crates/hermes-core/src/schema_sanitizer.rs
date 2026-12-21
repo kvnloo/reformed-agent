@@ -76,8 +76,34 @@ fn normalize_schema_definitions_refs_node(node: &mut Value) {
                 }
             }
 
-            for value in obj.values_mut() {
-                normalize_schema_definitions_refs_node(value);
+            for (key, value) in obj {
+                match key.as_str() {
+                    "properties" | "patternProperties" | "$defs" | "dependencies"
+                    | "dependentSchemas" => {
+                        if let Value::Object(schemas) = value {
+                            for schema in schemas.values_mut() {
+                                normalize_schema_definitions_refs_node(schema);
+                            }
+                        }
+                    }
+                    "items"
+                    | "prefixItems"
+                    | "additionalItems"
+                    | "contains"
+                    | "unevaluatedItems"
+                    | "additionalProperties"
+                    | "unevaluatedProperties"
+                    | "propertyNames"
+                    | "allOf"
+                    | "anyOf"
+                    | "oneOf"
+                    | "not"
+                    | "if"
+                    | "then"
+                    | "else"
+                    | "contentSchema" => normalize_schema_definitions_refs_node(value),
+                    _ => {}
+                }
             }
         }
         Value::Array(items) => {
@@ -508,6 +534,73 @@ mod tests {
     fn empty_and_none_tools_are_stable() {
         assert_eq!(sanitize_tool_schemas(Some(&json!([]))), Some(json!([])));
         assert_eq!(sanitize_tool_schemas(None), None);
+    }
+
+    #[test]
+    fn normalization_preserves_names_and_literal_values() {
+        let literal = json!({"definitions": 1, "$ref": "#/definitions/example"});
+        let schema = json!({
+            "definitions": {"definitions": {"type": "string"}},
+            "properties": {"definitions": {"$ref": "#/definitions/definitions"}},
+            "required": ["definitions"],
+            "default": literal,
+            "examples": [literal]
+        });
+        let normalized = normalize_schema_definitions_refs(&schema);
+        assert_eq!(normalized["$defs"], schema["definitions"]);
+        assert_eq!(
+            normalized["properties"],
+            json!({"definitions": {"$ref": "#/$defs/definitions"}})
+        );
+        assert_eq!(normalized["default"], literal);
+        assert_eq!(normalized["examples"], schema["examples"]);
+    }
+
+    #[test]
+    fn normalization_follows_subschemas_but_not_annotations() {
+        let reference = json!({"$ref": "#/definitions/Item"});
+        let expected = json!({"$ref": "#/$defs/Item"});
+        for key in [
+            "properties",
+            "patternProperties",
+            "$defs",
+            "dependencies",
+            "dependentSchemas",
+        ] {
+            let schema = json!({key: {"definitions": reference}});
+            assert_eq!(
+                normalize_schema_definitions_refs(&schema)[key]["definitions"],
+                expected,
+                "{key}"
+            );
+        }
+        for key in [
+            "items",
+            "additionalItems",
+            "contains",
+            "unevaluatedItems",
+            "additionalProperties",
+            "unevaluatedProperties",
+            "propertyNames",
+            "not",
+            "if",
+            "then",
+            "else",
+            "contentSchema",
+        ] {
+            assert_eq!(
+                normalize_schema_definitions_refs(&json!({key: reference}))[key],
+                expected,
+                "{key}"
+            );
+        }
+        for key in ["items", "prefixItems", "allOf", "anyOf", "oneOf"] {
+            assert_eq!(
+                normalize_schema_definitions_refs(&json!({key: [reference]}))[key][0],
+                expected,
+                "{key}"
+            );
+        }
     }
 
     #[test]
